@@ -25,7 +25,7 @@ FOR EACH ROW
 EXECUTE FUNCTION write_logs();
 
 UPDATE order_items
-SET unit_price = 68.68
+SET unit_price = 68.69
 WHERE product_id = 1;
 
 SELECT * FROM journal;
