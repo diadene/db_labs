@@ -9,7 +9,7 @@ CREATE TABLE users (
                        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                        name VARCHAR(30) NOT NULL,
                        email VARCHAR NOT NULL UNIQUE,               -- можно использовать как естественный ключ
-                       phone VARCHAR(19) NOT NULL,             -- максимальное количество символов в номере телефона - 19
+                       phone VARCHAR(19),             -- максимальное количество символов в номере телефона - 19
                        role user_role NOT NULL,
                        created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -18,7 +18,7 @@ CREATE TABLE sellers (
                          id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                          user_id BIGINT NOT NULL UNIQUE REFERENCES users(id) ON DELETE RESTRICT ON UPDATE CASCADE,
                          store_name VARCHAR(80) NOT NULL UNIQUE,            -- один пользователь не может иметь 2 магазина с одинаковым названием
-                         description TEXT NOT NULL,
+                         description TEXT,
                          created_at timestamptz NOT NULL DEFAULT now()
 );
 
