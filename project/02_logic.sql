@@ -54,28 +54,68 @@ EXECUTE FUNCTION check_existing_product_to_product_review();
 
 CREATE OR REPLACE FUNCTION update_products_quantity()
 RETURNS TRIGGER AS $$
+    DECLARE
+        products_info products%ROWTYPE;
+        delta int;
     BEGIN
 
 --         TODO: переделать логику
         IF tg_op = 'INSERT' THEN
-            BEGIN
-                SELECT id FROM products WHERE id = NEW.product_id FOR UPDATE;
-                IF NOT EXISTS(SELECT * FROM products WHERE id = NEW.product_id)
-                    THEN RAISE EXCEPTION 'Продукт % не существует', NEW.product_id;
-                ELSEIF EXISTS(SELECT is_active FROM products WHERE id = NEW.product_id)
-                    THEN RAISE EXCEPTION 'Продукт % не активен', (SELECT name from products WHERE id = NEW.product_id);
-                ELSEIF EXISTS(SELECT quantity from products WHERE quantity >= NEW.quantity)
-                    THEN RAISE EXCEPTION 'Продукта % не хватает на складе', (SELECT name from products WHERE id = NEW.product_id);
-                END IF;
-            END;
+            SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
+            IF NOT FOUND
+                THEN RAISE EXCEPTION 'Продукт c id % не существует', NEW.product_id;
+            ELSEIF NOT products_info.is_active
+                THEN RAISE EXCEPTION 'Продукт % не активен', products_info.name;
+            ELSEIF products_info.quantity < NEW.quantity
+                THEN RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
+            END IF;
+            UPDATE products
+            SET quantity =  quantity - NEW.quantity
+            WHERE id = NEW.product_id;
+            RETURN NEW;
 
         ELSEIF tg_op = 'UPDATE' THEN
-
+            IF OLD.product_id = NEW.product_id THEN
+                IF NEW.quantity - OLD.quantity > 0 THEN
+                    delta = NEW.quantity - OLD.quantity;
+                    SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
+                    IF products_info.quantity < delta THEN
+                        RAISE EXCEPTION 'Несовпадение количества у товара %', products_info.name;
+                    END IF;
+                    UPDATE products SET quantity = quantity - delta WHERE id = NEW.product_id;
+                ELSEIF NEW.quantity - OLD.quantity < 0 THEN
+                    delta = NEW.quantity - OLD.quantity;
+                    UPDATE products
+                    SET quantity = quantity - delta WHERE id = NEW.product_id;
+                END IF;
+            ELSEIF OLD.product_id <> NEW.product_id THEN
+                UPDATE products
+                SET quantity = quantity + OLD.quantity WHERE id = OLD.product_id;
+                SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
+                IF NOT FOUND
+                THEN RAISE EXCEPTION 'Продукт c id % не существует', NEW.product_id;
+                ELSEIF NOT products_info.is_active
+                THEN RAISE EXCEPTION 'Продукт % не активен', products_info.name;
+                ELSEIF products_info.quantity < NEW.quantity
+                THEN RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
+                END IF;
+                UPDATE products
+                SET quantity = quantity - NEW.quantity WHERE id = NEW.product_id;
+            END IF;
+            RETURN NEW;
 
         ELSEIF tg_op = 'DELETE' THEN
-
-
+            UPDATE products
+            SET quantity = quantity + OLD.quantity
+            WHERE id = OLD.product_id;
+            RETURN OLD;
         END IF;
 
     END;
     $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_update_products_quantity
+    BEFORE INSERT OR UPDATE OF product_id, quantity OR DELETE ON order_items
+    FOR EACH ROW
+    EXECUTE FUNCTION update_products_quantity();
+
