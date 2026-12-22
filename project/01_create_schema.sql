@@ -114,5 +114,12 @@ CREATE TABLE product_review (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE order_status_history (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    order_id BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    old_status order_status NOT NULL,
+    new_status order_status NOT NULL,
+    changed_at timestamptz NOT NULL DEFAULT now()
+);
 
 

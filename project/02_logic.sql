@@ -119,3 +119,132 @@ CREATE OR REPLACE TRIGGER trg_update_products_quantity
     FOR EACH ROW
     EXECUTE FUNCTION update_products_quantity();
 
+-- Функция и триггер для аудита изменения статусов заказа
+CREATE OR REPLACE FUNCTION log_order_status_change()
+    RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.status IS DISTINCT FROM NEW.status THEN
+        INSERT INTO order_status_history (order_id, old_status, new_status)
+        VALUES (NEW.id, OLD.status, NEW.status);
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_log_order_status_change
+    AFTER UPDATE OF status ON orders
+    FOR EACH ROW
+EXECUTE FUNCTION log_order_status_change();
+
+
+-- NOTE: Функции:
+
+-- 1. Функция оформления заказа (создание orders + перенос позиций из basket_items в order_items + списание остатков + создание payment)
+CREATE OR REPLACE FUNCTION create_order_from_basket(p_user_id BIGINT, p_address VARCHAR, p_method paid_method)
+RETURNS BIGINT AS $$
+    DECLARE
+        v_order_id BIGINT;
+    BEGIN
+    IF NOT EXISTS (SELECT 1 FROM basket
+                            JOIN basket_items ON basket.id = basket_items.basket_id
+                   WHERE user_id = p_user_id) THEN
+        RAISE EXCEPTION 'Корзина пользователя с ID % не найдена либо пуста', p_user_id;
+    END IF;
+
+    INSERT INTO orders (user_id, address)
+    VALUES (p_user_id, p_address)
+    RETURNING id INTO v_order_id;
+
+    INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+    SELECT v_order_id, basket_items.product_id, basket_items.quantity, products.price FROM basket_items
+        JOIN products ON basket_items.product_id = products.id
+        JOIN basket ON basket_items.basket_id = basket.id
+        WHERE basket.user_id = p_user_id;
+
+    INSERT INTO payment (order_id, amount, method)
+    VALUES (v_order_id, (SELECT SUM(quantity * unit_price) FROM order_items WHERE order_id = v_order_id), p_method);
+
+    DELETE FROM basket_items WHERE basket_id = (SELECT id FROM basket WHERE user_id = p_user_id);
+    RETURN v_order_id;
+    END;
+
+    $$ LANGUAGE plpgsql;
+
+-- 2. Функция отмены заказа
+CREATE OR REPLACE FUNCTION cancel_order(p_order_id BIGINT)
+RETURNS VOID AS $$
+    DECLARE
+        curr_status order_status;
+    BEGIN
+        SELECT status INTO curr_status FROM orders WHERE id = p_order_id FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Заказ под номером % не найден', p_order_id;
+        ELSEIF curr_status = 'cancelled' OR curr_status = 'delivered' THEN
+            RAISE EXCEPTION 'Заказ % со статусом % не может быть отменен', p_order_id, curr_status;
+        END IF;
+
+        UPDATE orders
+        SET status = 'cancelled' WHERE id = p_order_id;
+
+        UPDATE products
+        SET quantity = quantity + order_items.quantity FROM order_items WHERE products.id = order_items.product_id AND order_items.order_id = p_order_id;
+
+    END;
+    $$ LANGUAGE plpgsql;
+
+-- 3. Функция смены статуса доставки
+CREATE OR REPLACE FUNCTION update_delivery_status(
+    p_delivery_id BIGINT,
+    p_new_status delivery_status
+)
+    RETURNS VOID AS $$
+DECLARE
+    curr_status delivery_status;
+    curr_order_id BIGINT;
+    curr_order_status order_status;
+BEGIN
+    SELECT status, order_id
+    INTO curr_status, curr_order_id
+    FROM delivery
+    WHERE id = p_delivery_id
+        FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Запись доставки с ID % не найдена', p_delivery_id;
+    END IF;
+
+    IF curr_status = 'received' THEN
+        RAISE EXCEPTION 'Доставка % уже завершена (статус: %), изменение невозможно', p_delivery_id, curr_status;
+    END IF;
+
+    IF curr_status = p_new_status THEN
+        RAISE EXCEPTION 'Доставка % уже находится в статусе %', p_delivery_id, p_new_status;
+    END IF;
+
+    SELECT status
+    INTO curr_order_status
+    FROM orders
+    WHERE id = curr_order_id
+        FOR UPDATE;
+
+    IF curr_order_status = 'cancelled' THEN
+        RAISE EXCEPTION 'Невозможно изменить статус доставки %: связанный заказ % отменён', p_delivery_id, curr_order_id;
+    END IF;
+
+    UPDATE delivery
+    SET status = p_new_status
+    WHERE id = p_delivery_id;
+
+    -- Синхронизация статуса заказа (при смене статуса автоматически сработает триггер аудита trg_log_order_status_change)
+    IF p_new_status IN ('handed_to_courier', 'in_transit') AND curr_order_status <> 'in_delivery' THEN
+        UPDATE orders
+        SET status = 'in_delivery'
+        WHERE id = curr_order_id;
+    ELSIF p_new_status = 'received' AND curr_order_status <> 'delivered' THEN
+        UPDATE orders
+        SET status = 'delivered'
+        WHERE id = curr_order_id;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
