@@ -158,12 +158,5 @@ SELECT * FROM products WHERE quantity = 10 OR quantity = 5;
 
 
 
-
-
-
-
-
-
-
 -- NOTE: Удаление всех данных из таблиц и сброс счетчика ID
 TRUNCATE TABLE users, sellers, products, product_review, seller_review, categories, orders, order_items  RESTART IDENTITY CASCADE;
