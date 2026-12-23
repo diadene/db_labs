@@ -66,29 +66,47 @@ CREATE TABLE basket_items (
     quantity INT NOT NULL CHECK ( quantity > 0 )
 );
 
+-- Партиционированная таблица заказов (RANGE по дате создания)
 CREATE TABLE orders (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id BIGINT GENERATED ALWAYS AS IDENTITY,
     user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT ON UPDATE CASCADE,
     status order_status NOT NULL DEFAULT 'created',
     address VARCHAR(255) NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
 
+-- Секции (партиции) таблицы orders
+CREATE TABLE orders_2025 PARTITION OF orders
+    FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2026-01-01 00:00:00+00');
+
+CREATE TABLE orders_2026 PARTITION OF orders
+    FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
+
+CREATE TABLE orders_default PARTITION OF orders DEFAULT;
+
+-- Дочерние таблицы с составными внешними ключами (order_id, order_created_at)
 CREATE TABLE order_items (
-    order_id BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    order_id BIGINT NOT NULL,
+    order_created_at timestamptz NOT NULL,
     product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE RESTRICT ON UPDATE CASCADE,
-    PRIMARY KEY (order_id, product_id),
+    PRIMARY KEY (order_id, order_created_at, product_id),
+    FOREIGN KEY (order_id, order_created_at) REFERENCES orders(id, created_at) ON DELETE CASCADE ON UPDATE CASCADE,
     quantity INT NOT NULL CHECK ( quantity > 0 ),
     unit_price numeric(12, 2) NOT NULL CHECK ( unit_price > 0 )
 );
 
+
 CREATE TABLE payment (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    order_id BIGINT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    amount numeric(12, 2) NOT NULL CHECK ( amount > 0 ),
-    method paid_method NOT NULL DEFAULT 'cash',
-    paid BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at timestamptz NOT NULL DEFAULT now()
+     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     order_id BIGINT NOT NULL,
+     order_created_at timestamptz NOT NULL,
+     UNIQUE (order_id, order_created_at),
+     FOREIGN KEY (order_id, order_created_at) REFERENCES orders(id, created_at) ON DELETE CASCADE ON UPDATE CASCADE,
+     amount numeric(12, 2) NOT NULL CHECK ( amount > 0 ),
+     method paid_method NOT NULL DEFAULT 'cash',
+     paid BOOLEAN NOT NULL DEFAULT FALSE,
+     created_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE truck (
@@ -97,10 +115,14 @@ CREATE TABLE truck (
     model TEXT NOT NULL
 );
 
+
 CREATE TABLE delivery (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     truck_id BIGINT NOT NULL REFERENCES truck(id) ON DELETE RESTRICT ON UPDATE CASCADE,
-    order_id BIGINT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    order_id BIGINT NOT NULL,
+    order_created_at timestamptz NOT NULL,
+    UNIQUE (order_id, order_created_at),
+    FOREIGN KEY (order_id, order_created_at) REFERENCES orders(id, created_at) ON DELETE CASCADE ON UPDATE CASCADE,
     status delivery_status NOT NULL DEFAULT 'gathering'
 );
 
@@ -116,10 +138,11 @@ CREATE TABLE product_review (
 
 CREATE TABLE order_status_history (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    order_id BIGINT NOT NULL REFERENCES orders(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    order_id BIGINT NOT NULL,
+    order_created_at timestamptz NOT NULL,
+    FOREIGN KEY (order_id, order_created_at) REFERENCES orders(id, created_at) ON DELETE CASCADE ON UPDATE CASCADE,
     old_status order_status NOT NULL,
     new_status order_status NOT NULL,
     changed_at timestamptz NOT NULL DEFAULT now()
 );
-
 

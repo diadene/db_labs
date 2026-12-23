@@ -53,83 +53,191 @@ CREATE OR REPLACE TRIGGER trg_check_existing_product_to_product_review
 EXECUTE FUNCTION check_existing_product_to_product_review();
 
 CREATE OR REPLACE FUNCTION update_products_quantity()
-RETURNS TRIGGER AS $$
-    DECLARE
-        products_info products%ROWTYPE;
-        delta int;
-    BEGIN
+    RETURNS TRIGGER AS $$
+DECLARE
+    products_info products%ROWTYPE;
+    delta INT;
+    curr_status order_status;
+BEGIN
 
---         TODO: переделать логику
-        IF tg_op = 'INSERT' THEN
-            SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
-            IF NOT FOUND
-                THEN RAISE EXCEPTION 'Продукт c id % не существует', NEW.product_id;
-            ELSEIF NOT products_info.is_active
-                THEN RAISE EXCEPTION 'Продукт % не активен', products_info.name;
-            ELSEIF products_info.quantity < NEW.quantity
-                THEN RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
-            END IF;
-            UPDATE products
-            SET quantity =  quantity - NEW.quantity
-            WHERE id = NEW.product_id;
-            RETURN NEW;
+    -- Добавление позиции в заказ
+    IF TG_OP = 'INSERT' THEN
 
-        ELSEIF tg_op = 'UPDATE' THEN
-            IF OLD.product_id = NEW.product_id THEN
-                IF NEW.quantity - OLD.quantity > 0 THEN
-                    delta = NEW.quantity - OLD.quantity;
-                    SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
-                    IF products_info.quantity < delta THEN
-                        RAISE EXCEPTION 'Несовпадение количества у товара %', products_info.name;
-                    END IF;
-                    UPDATE products SET quantity = quantity - delta WHERE id = NEW.product_id;
-                ELSEIF NEW.quantity - OLD.quantity < 0 THEN
-                    delta = NEW.quantity - OLD.quantity;
-                    UPDATE products
-                    SET quantity = quantity - delta WHERE id = NEW.product_id;
+        SELECT status
+        INTO curr_status
+        FROM orders
+        WHERE id = NEW.order_id
+          AND created_at = NEW.order_created_at
+            FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Заказ % не найден', NEW.order_id;
+        END IF;
+
+        IF curr_status = 'cancelled' THEN
+            RAISE EXCEPTION 'Невозможно добавить товар в отменённый заказ %', NEW.order_id;
+        END IF;
+
+        SELECT *
+        INTO products_info
+        FROM products
+        WHERE id = NEW.product_id
+            FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Продукт с id % не существует', NEW.product_id;
+        ELSIF NOT products_info.is_active THEN
+            RAISE EXCEPTION 'Продукт % не активен', products_info.name;
+        ELSIF products_info.quantity < NEW.quantity THEN
+            RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
+        END IF;
+
+        UPDATE products
+        SET quantity = quantity - NEW.quantity
+        WHERE id = NEW.product_id;
+
+        RETURN NEW;
+
+
+        -- Изменение существующей позиции
+    ELSIF TG_OP = 'UPDATE' THEN
+
+        -- Запрещаем перенос позиции в другой заказ
+        IF NEW.order_id IS DISTINCT FROM OLD.order_id
+            OR NEW.order_created_at IS DISTINCT FROM OLD.order_created_at THEN
+            RAISE EXCEPTION 'Нельзя переносить позицию между заказами';
+        END IF;
+
+        SELECT status
+        INTO curr_status
+        FROM orders
+        WHERE id = OLD.order_id
+          AND created_at = OLD.order_created_at
+            FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Заказ % не найден', OLD.order_id;
+        END IF;
+
+        IF curr_status = 'cancelled' THEN
+            RAISE EXCEPTION 'Невозможно изменить позиции отменённого заказа %', OLD.order_id;
+        END IF;
+
+        -- Если товар остался прежним
+        IF OLD.product_id = NEW.product_id THEN
+
+            delta := NEW.quantity - OLD.quantity;
+
+            IF delta > 0 THEN
+
+                SELECT *
+                INTO products_info
+                FROM products
+                WHERE id = NEW.product_id
+                    FOR UPDATE;
+
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Продукт с id % не существует', NEW.product_id;
+                ELSIF NOT products_info.is_active THEN
+                    RAISE EXCEPTION 'Продукт % не активен', products_info.name;
+                ELSIF products_info.quantity < delta THEN
+                    RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
                 END IF;
-            ELSEIF OLD.product_id <> NEW.product_id THEN
-                UPDATE products
-                SET quantity = quantity + OLD.quantity WHERE id = OLD.product_id;
-                SELECT * INTO products_info FROM products WHERE id = NEW.product_id FOR UPDATE;
-                IF NOT FOUND
-                THEN RAISE EXCEPTION 'Продукт c id % не существует', NEW.product_id;
-                ELSEIF NOT products_info.is_active
-                THEN RAISE EXCEPTION 'Продукт % не активен', products_info.name;
-                ELSEIF products_info.quantity < NEW.quantity
-                THEN RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
-                END IF;
-                UPDATE products
-                SET quantity = quantity - NEW.quantity WHERE id = NEW.product_id;
-            END IF;
-            RETURN NEW;
 
-        ELSEIF tg_op = 'DELETE' THEN
+                UPDATE products
+                SET quantity = quantity - delta
+                WHERE id = NEW.product_id;
+
+            ELSIF delta < 0 THEN
+
+                UPDATE products
+                SET quantity = quantity - delta
+                WHERE id = OLD.product_id;
+
+            END IF;
+
+            -- Если товар заменяется другим
+        ELSE
+
+            SELECT *
+            INTO products_info
+            FROM products
+            WHERE id = NEW.product_id
+                FOR UPDATE;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Продукт с id % не существует', NEW.product_id;
+            ELSIF NOT products_info.is_active THEN
+                RAISE EXCEPTION 'Продукт % не активен', products_info.name;
+            ELSIF products_info.quantity < NEW.quantity THEN
+                RAISE EXCEPTION 'Продукта % не хватает на складе', products_info.name;
+            END IF;
+
+            -- Возвращаем прежний товар
             UPDATE products
             SET quantity = quantity + OLD.quantity
             WHERE id = OLD.product_id;
-            RETURN OLD;
+
+            -- Списываем новый товар
+            UPDATE products
+            SET quantity = quantity - NEW.quantity
+            WHERE id = NEW.product_id;
+
         END IF;
 
-    END;
-    $$ LANGUAGE plpgsql;
+        RETURN NEW;
+
+
+        -- Удаление позиции из заказа
+    ELSIF TG_OP = 'DELETE' THEN
+
+        SELECT status
+        INTO curr_status
+        FROM orders
+        WHERE id = OLD.order_id
+          AND created_at = OLD.order_created_at
+            FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Заказ % не найден', OLD.order_id;
+        END IF;
+
+        IF curr_status = 'cancelled' THEN
+            RAISE EXCEPTION 'Невозможно удалить позиции отменённого заказа %', OLD.order_id;
+        END IF;
+
+        UPDATE products
+        SET quantity = quantity + OLD.quantity
+        WHERE id = OLD.product_id;
+
+        RETURN OLD;
+
+    END IF;
+
+    RETURN NULL;
+
+END;
+$$ LANGUAGE plpgsql;
+
 
 CREATE OR REPLACE TRIGGER trg_update_products_quantity
-    BEFORE INSERT OR UPDATE OF product_id, quantity OR DELETE ON order_items
+    BEFORE INSERT OR UPDATE OF product_id, quantity OR DELETE
+    ON order_items
     FOR EACH ROW
-    EXECUTE FUNCTION update_products_quantity();
+EXECUTE FUNCTION update_products_quantity();
 
 -- Функция и триггер для аудита изменения статусов заказа
 CREATE OR REPLACE FUNCTION log_order_status_change()
     RETURNS TRIGGER AS $$
 BEGIN
     IF OLD.status IS DISTINCT FROM NEW.status THEN
-        INSERT INTO order_status_history (order_id, old_status, new_status)
-        VALUES (NEW.id, OLD.status, NEW.status);
+        INSERT INTO order_status_history (order_id, order_created_at, old_status, new_status)
+        VALUES (NEW.id, NEW.created_at, OLD.status, NEW.status);
     END IF;
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
+
 
 CREATE OR REPLACE TRIGGER trg_log_order_status_change
     AFTER UPDATE OF status ON orders
@@ -139,58 +247,70 @@ EXECUTE FUNCTION log_order_status_change();
 
 -- NOTE: Функции:
 
--- 1. Функция оформления заказа (создание orders + перенос позиций из basket_items в order_items + списание остатков + создание payment)
+
+-- 1. Функция оформления заказа
 CREATE OR REPLACE FUNCTION create_order_from_basket(p_user_id BIGINT, p_address VARCHAR, p_method paid_method)
-RETURNS BIGINT AS $$
-    DECLARE
-        v_order_id BIGINT;
-    BEGIN
-    IF NOT EXISTS (SELECT 1 FROM basket
-                            JOIN basket_items ON basket.id = basket_items.basket_id
-                   WHERE user_id = p_user_id) THEN
+    RETURNS BIGINT AS $$
+DECLARE
+    v_order_id BIGINT;
+    v_order_created_at timestamptz;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM basket
+                          JOIN basket_items ON basket.id = basket_items.basket_id
+        WHERE user_id = p_user_id
+    ) THEN
         RAISE EXCEPTION 'Корзина пользователя с ID % не найдена либо пуста', p_user_id;
     END IF;
 
     INSERT INTO orders (user_id, address)
     VALUES (p_user_id, p_address)
-    RETURNING id INTO v_order_id;
+    RETURNING id, created_at INTO v_order_id, v_order_created_at;
 
-    INSERT INTO order_items (order_id, product_id, quantity, unit_price)
-    SELECT v_order_id, basket_items.product_id, basket_items.quantity, products.price FROM basket_items
-        JOIN products ON basket_items.product_id = products.id
-        JOIN basket ON basket_items.basket_id = basket.id
-        WHERE basket.user_id = p_user_id;
+    INSERT INTO order_items (order_id, order_created_at, product_id, quantity, unit_price)
+    SELECT v_order_id, v_order_created_at, basket_items.product_id, basket_items.quantity, products.price
+    FROM basket_items
+             JOIN products ON basket_items.product_id = products.id
+             JOIN basket ON basket_items.basket_id = basket.id
+    WHERE basket.user_id = p_user_id;
 
-    INSERT INTO payment (order_id, amount, method)
-    VALUES (v_order_id, (SELECT SUM(quantity * unit_price) FROM order_items WHERE order_id = v_order_id), p_method);
+    INSERT INTO payment (order_id, order_created_at, amount, method)
+    VALUES (
+               v_order_id,
+               v_order_created_at,
+               (SELECT SUM(quantity * unit_price) FROM order_items WHERE order_id = v_order_id),
+               p_method
+           );
 
     DELETE FROM basket_items WHERE basket_id = (SELECT id FROM basket WHERE user_id = p_user_id);
     RETURN v_order_id;
-    END;
-
-    $$ LANGUAGE plpgsql;
+END;
+$$ LANGUAGE plpgsql;
 
 -- 2. Функция отмены заказа
 CREATE OR REPLACE FUNCTION cancel_order(p_order_id BIGINT)
-RETURNS VOID AS $$
-    DECLARE
-        curr_status order_status;
-    BEGIN
-        SELECT status INTO curr_status FROM orders WHERE id = p_order_id FOR UPDATE;
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'Заказ под номером % не найден', p_order_id;
-        ELSEIF curr_status = 'cancelled' OR curr_status = 'delivered' THEN
-            RAISE EXCEPTION 'Заказ % со статусом % не может быть отменен', p_order_id, curr_status;
-        END IF;
+    RETURNS VOID AS $$
+DECLARE
+    curr_status order_status;
+BEGIN
+    SELECT status
+    INTO curr_status
+    FROM orders
+    WHERE id = p_order_id
+        FOR UPDATE;
 
-        UPDATE orders
-        SET status = 'cancelled' WHERE id = p_order_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Заказ под номером % не найден', p_order_id;
+    ELSEIF curr_status = 'cancelled' OR curr_status = 'delivered' THEN
+        RAISE EXCEPTION 'Заказ % со статусом % не может быть отменен', p_order_id, curr_status;
+    END IF;
 
-        UPDATE products
-        SET quantity = quantity + order_items.quantity FROM order_items WHERE products.id = order_items.product_id AND order_items.order_id = p_order_id;
+    UPDATE orders
+    SET status = 'cancelled'
+    WHERE id = p_order_id;
 
-    END;
-    $$ LANGUAGE plpgsql;
+END;
+$$ LANGUAGE plpgsql;
 
 -- 3. Функция смены статуса доставки
 CREATE OR REPLACE FUNCTION update_delivery_status(
@@ -248,3 +368,33 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Функция возврата товаров на склад при отмене заказа
+CREATE OR REPLACE FUNCTION return_products_on_order_cancel()
+    RETURNS TRIGGER AS $$
+DECLARE
+    item RECORD;
+BEGIN
+    IF OLD.status <> 'cancelled' AND NEW.status = 'cancelled' THEN
+
+        FOR item IN
+            SELECT product_id, quantity
+            FROM order_items
+            WHERE order_id = NEW.id
+              AND order_created_at = NEW.created_at
+            ORDER BY product_id
+            LOOP
+                UPDATE products
+                SET quantity = quantity + item.quantity
+                WHERE id = item.product_id;
+            END LOOP;
+
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER trg_return_products_on_order_cancel
+    AFTER UPDATE OF status ON orders
+    FOR EACH ROW
+EXECUTE FUNCTION return_products_on_order_cancel();
